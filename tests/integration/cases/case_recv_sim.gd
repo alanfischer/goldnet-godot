@@ -54,7 +54,7 @@ func _x() -> float:
 
 func client_step(t: float) -> void:
 	if at(t, 0.5, "peer"):
-		check(goldnet().multiplayer_peer is ENetMultiplayerPeer, "multiplayer_peer is still the game's own peer")
+		check(goldnet().multiplayer_peer == main.game_peer, "multiplayer_peer is still the game's own peer")
 	if at(t, 1.0, "ask_plain"):
 		_ask(t)
 	if at(t, 1.8, "judge_plain"):

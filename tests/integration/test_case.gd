@@ -7,7 +7,8 @@ extends RefCounted
 ## with no import step.
 ##
 ## Each case runs as a pair of processes — one server, one client — connected over a real
-## ENetMultiplayerPeer with a real GoldNetMultiplayer installed. That's the point: these
+## GoldNetPeer or ENetMultiplayerPeer with a real GoldNetMultiplayer installed. That's the point:
+## these
 ## exercise the snapshot/ack/spawn paths end to end, which the standalone unit tests in
 ## ../ cannot reach (godot-cpp's Variant and StreamPeerBuffer only work inside a running
 ## engine).

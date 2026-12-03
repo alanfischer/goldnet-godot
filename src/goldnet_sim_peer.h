@@ -1,8 +1,8 @@
 #pragma once
 
 // GoldNetSimPeer — the receive side of the network-condition sim. Wraps a client's
-// MultiplayerPeer and holds what arrives on it in a goldnet::NetSim before the inner
-// SceneMultiplayer sees it, so a client alone can play over a slow, lossy downlink: loss drops
+// MultiplayerPeer and holds what arrives on it in a goldnet::NetSim before GoldNetMultiplayer
+// reads it, so a client alone can play over a slow, lossy downlink: loss drops
 // unreliable packets, latency and spikes delay everything, and a link cap queues. Its sends
 // pass straight through; the send leg has its own sim in GoldNetMultiplayer.
 //
@@ -34,8 +34,8 @@ public:
 private:
 	Ref<MultiplayerPeer> wrapped;
 	Sim sim;
-	std::deque<Packet> ready; // released by the sim, waiting for the inner to read them
-	PackedByteArray current;  // the packet the inner last read; its bytes must outlive _get_packet
+	std::deque<Packet> ready; // released by the sim, waiting to be read
+	PackedByteArray current;  // the packet last read; its bytes must outlive _get_packet
 	int64_t delivered_bytes = 0;
 	int64_t delivered_packets = 0;
 

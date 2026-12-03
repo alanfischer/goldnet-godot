@@ -34,7 +34,17 @@ loss levels where reliable replication drops clients (see **Performance** below)
    script fails to compile. A game that should fall back to stock replication instead
    checks `ClassDB.class_exists(&"GoldNetMultiplayer")` and creates it with
    `ClassDB.instantiate(&"GoldNetMultiplayer")`.
-3. Keep your stock synchronizers, spawners, and `@rpc` methods as-is.
+3. Connect with `GoldNetPeer`, goldnet's own peer over raw UDP with a GoldSrc-style handshake
+   (version check, reject reasons, timeouts). Any other `MultiplayerPeer` (ENet, say) also works as
+   the pipe, at the cost of its own headers.
+   ```gdscript
+   var peer := GoldNetPeer.new()
+   peer.create_server(9050, 16)        # or peer.create_client("example.org", 9050)
+   multiplayer.multiplayer_peer = peer
+   # a failed or ended client: peer.get_close_reason() says why, in words
+   ```
+   A client's only peer is the server: nothing is relayed between clients.
+   Keep your stock synchronizers, spawners, and `@rpc` methods as-is.
 4. For PVS bandwidth culling, drive per-peer visibility through the push API rather
    than `add_visibility_filter` (goldnet can't read filters — see **How it works**):
    ```gdscript
@@ -215,15 +225,8 @@ loss levels where reliable replication drops clients (see **Performance** below)
    gn.command_rate = 30          # packets/sec (GoldSrc cl_cmdrate); 0 = as commands are made
    gn.auto_command_rate = true   # or let goldnet pick it
    ```
-10. (Optional) Keep an RPC off the netchan by declaring it on a channel other than 0. It goes
-   through the inner `SceneMultiplayer` straight away, ordered only against its own channel, as stock
-   orders each channel apart. That suits traffic with its own pacing, like voice, which shouldn't
-   compete with the snapshot's budget, and a call that can't wait for the next snapshot, like a
-   kick reason sent just before the disconnect.
-   ```gdscript
-   @rpc("authority", "call_remote", "unreliable", 1)
-   func sync_voice(packet: PackedByteArray) -> void: ...
-   ```
+10. Channels are ignored: every RPC rides the netchan. An unreliable call bigger than 512 bytes
+   goes reliably instead, with a warning the first time.
    With `auto_command_rate` on, the client picks its command rate from the server's report of how
    far behind its uplink packets arrive, carried in each snapshot header. It starts at 20 packets a
    second and climbs quickly until the uplink first queues, so a slow link isn't flooded before a
@@ -263,15 +266,13 @@ send-side loss / latency / spike simulator. Both are templated on the
 host's value type and reach the engine only through a small host interface — read a
 slot, test visibility, encode a value, send bytes — so Godot's `Variant`s pass through
 unconverted. Everything Godot-specific (synchronizers, spawners, `Variant` encoding, the
-inner `SceneMultiplayer`) is the adapter in `src/`.
+peer) is the adapter in `src/`.
 
-**Composition, not replacement.** `GoldNetMultiplayer extends
-MultiplayerAPIExtension` and holds an inner stock `SceneMultiplayer`
-(`MultiplayerAPI::create_default_interface()`). Handshake, auth and peer lifecycle
-are delegated to the inner, which also carries goldnet's own packets; goldnet overrides the
-object-configuration + poll path that drives state replication, and the `@rpc` path (see
-**RPCs on the netchan**). It relays the inner's lifecycle signals up to itself so the consuming
-game listens on one object.
+**No SceneMultiplayer underneath.** `GoldNetMultiplayer extends MultiplayerAPIExtension` and
+uses its `MultiplayerPeer` as a datagram pipe: every packet on it is goldnet's, a snapshot or an
+uplink packet with nothing in front. Peer lifecycle comes from the peer's signals and status,
+turned into `connected_to_server`, `connection_failed` and `server_disconnected` on the same
+transitions SceneMultiplayer uses. `GoldNetPeer` sets sessions up with goldnet's `connection.h`.
 
 **Server-given ids.** The server hands every replicated node its `net_id`, counting from 1, so
 ids stay small on the wire: a byte each under 128, two under 16384. A client learns them as the
@@ -324,9 +325,8 @@ flight at a time and goes again only when an ack proves it lost; a call bigger t
 in fragments, up to 32 in flight, one per packet (GoldSrc sent one per round trip); the datagram
 goes whole or not at all, and never plays after a newer packet's. So state and events share one ordered stream: a death RPC can't be overtaken by
 the snapshot that hides the body, and the peer's rate counts every byte. `call_local` and
-`get_remote_sender_id()` behave as with the inner. What stays on the inner: a client's call to
-another client, an unreliable call bigger than 512 bytes, and any RPC declared on a channel other
-than 0.
+`get_remote_sender_id()` behave as with SceneMultiplayer. A client's call meant for another
+client isn't relayed.
 
 **The snapshot protocol (delta against acked baseline).** Each tick, per peer, the
 server emits one unreliable snapshot:
@@ -561,8 +561,8 @@ by the integration suite instead.
 ./tests/integration/run.sh ring_expiry
 ```
 
-Each case runs a **server and client process pair** over a real `ENetMultiplayerPeer`
-with a real `GoldNetMultiplayer` installed, so it exercises the actual snapshot, ack,
+Each case runs a **server and client process pair** over a real `GoldNetPeer`, and again over
+`ENetMultiplayerPeer` (`CARRIAGES=udp` for one), with a real `GoldNetMultiplayer` installed, so it exercises the actual snapshot, ack,
 and spawn paths. The client holds the assertions and its exit code is the verdict; the
 server is a cooperative peer. Logs land in `tests/integration/.logs/`.
 

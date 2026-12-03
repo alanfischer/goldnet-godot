@@ -7,8 +7,8 @@
 #include <godot_cpp/core/defs.hpp>
 #include <godot_cpp/godot.hpp>
 
-#include "goldnet_link.h"
 #include "goldnet_multiplayer.h"
+#include "goldnet_peer.h"
 #include "goldnet_sim_peer.h"
 
 using namespace godot;
@@ -17,8 +17,8 @@ void initialize_goldnet_module(ModuleInitializationLevel p_level) {
 	if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
 		return;
 	}
-	GDREGISTER_INTERNAL_CLASS(GoldNetLink);
 	ClassDB::register_class<GoldNetMultiplayer>();
+	ClassDB::register_class<GoldNetPeer>();
 	GDREGISTER_INTERNAL_CLASS(GoldNetSimPeer);
 
 	// godot-cpp only pre-registers instance-binding callbacks for classes it explicitly touches.
