@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -uo pipefail
 # Run goldnet's in-engine integration cases. Each case is a server+client process pair
-# talking over a real ENetMultiplayerPeer with a real GoldNetMultiplayer installed; the
-# client holds the assertions and its exit code is the verdict.
+# talking over a real peer with a real GoldNetMultiplayer installed, once on each carriage:
+# GoldNetPeer (udp) and ENetMultiplayerPeer (enet). The client holds the assertions and its
+# exit code is the verdict.
 #
 # Usage:
-#   ./run.sh                    # all cases in cases/
+#   ./run.sh                    # all cases in cases/, on both carriages
 #   ./run.sh ring_expiry        # just the named case(s)
+#   CARRIAGES=udp ./run.sh      # one carriage
 #
 # Override the engine with GODOT=/path/to/Godot. Requires ../../build.sh to have been run
 # — without the built extension every case fails at "GoldNetMultiplayer missing".
@@ -61,10 +63,19 @@ PASS=0
 FAIL=0
 FAILED_CASES=()
 
-for case_name in "${CASES[@]}"; do
+RUNS=()
+for carriage in ${CARRIAGES:-udp enet}; do
+    for case_name in "${CASES[@]}"; do
+        RUNS+=("$case_name@$carriage")
+    done
+done
+
+for run in "${RUNS[@]}"; do
+    case_name="${run%@*}"
+    carriage="${run#*@}"
     echo ""
-    echo "--- $case_name ---"
-    server_log="$LOG_DIR/$case_name.server.log"
+    echo "--- $case_name ($carriage) ---"
+    server_log="$LOG_DIR/$case_name.$carriage.server.log"
     case_file="$SCRIPT_DIR/cases/case_$case_name.gd"
 
     # Cases needing more than one client declare it with a `## @clients N` line; the
@@ -74,7 +85,7 @@ for case_name in "${CASES[@]}"; do
     [ -n "$n_clients" ] || n_clients=1
 
     "$GODOT" --headless --path "$SCRIPT_DIR" -- --server --case "$case_name" \
-        --clients "$n_clients" > "$server_log" 2>&1 &
+        --clients "$n_clients" --carriage "$carriage" > "$server_log" 2>&1 &
     server_pid=$!
 
     # The client retries its connect, so it can start immediately; but if the server died
@@ -92,7 +103,7 @@ for case_name in "${CASES[@]}"; do
     if ! kill -0 "$server_pid" 2>/dev/null; then
         echo "FAIL $case_name: server exited during startup"
         sed 's/^/  | /' "$server_log" | tail -20
-        FAIL=$((FAIL + 1)); FAILED_CASES+=("$case_name")
+        FAIL=$((FAIL + 1)); FAILED_CASES+=("$run")
         continue
     fi
 
@@ -100,9 +111,9 @@ for case_name in "${CASES[@]}"; do
     client_pids=()
     client_logs=()
     for i in $(seq 0 $((n_clients - 1))); do
-        log="$LOG_DIR/$case_name.client$i.log"
+        log="$LOG_DIR/$case_name.$carriage.client$i.log"
         "$GODOT" --headless --path "$SCRIPT_DIR" -- --client --case "$case_name" \
-            --client-index "$i" --clients "$n_clients" > "$log" 2>&1 &
+            --client-index "$i" --clients "$n_clients" --carriage "$carriage" > "$log" 2>&1 &
         client_pids+=($!)
         client_logs+=("$log")
     done
@@ -136,7 +147,7 @@ for case_name in "${CASES[@]}"; do
 
     if [ "$client_rc" -eq 0 ]; then
         for log in "${client_logs[@]}"; do
-            grep -E "^PASS" "$log" || echo "PASS $case_name"
+            grep -E "^PASS" "$log" || echo "PASS $case_name ($carriage)"
         done
         PASS=$((PASS + 1))
     else
@@ -150,7 +161,7 @@ for case_name in "${CASES[@]}"; do
             echo "  --- $(basename "$log") ---"
             sed 's/^/  | /' "$log" | tail -15
         done
-        FAIL=$((FAIL + 1)); FAILED_CASES+=("$case_name")
+        FAIL=$((FAIL + 1)); FAILED_CASES+=("$run")
     fi
 done
 

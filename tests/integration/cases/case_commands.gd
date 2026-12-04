@@ -8,8 +8,8 @@ extends "res://test_case.gd"
 ## The server records what arrived and who get_remote_sender_id() said sent it, and reports
 ## back once the client has stopped.
 ##
-## The commands are declared reliable, so if goldnet failed to carry them they'd still
-## arrive through the inner and the order check alone would pass. The command stats are
+## The commands are declared reliable, so if goldnet failed to carry them as commands they'd
+## still arrive as netchan messages and the order check alone would pass. The command stats are
 ## the evidence goldnet carried them: commands were unacked for a while, then all acked.
 ##
 ##   t=0.2-4.2  client sends 240 commands at 60 Hz, 20% loss each way, 30 ms each way

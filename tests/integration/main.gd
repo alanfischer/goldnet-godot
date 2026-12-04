@@ -4,6 +4,7 @@ extends Node
 ##   godot --headless --path tests/integration -- --server --case ring_expiry
 ##   godot --headless --path tests/integration -- --client --case ring_expiry
 ##
+## --carriage udp (the default) runs on GoldNetPeer, --carriage enet on ENetMultiplayerPeer.
 ## See run.sh, which orchestrates both halves and reports the verdict.
 
 const PORT := 9978
@@ -15,6 +16,7 @@ var _spawner: MultiplayerSpawner
 var _connected := false
 var _t := 0.0
 var _wait_t := 0.0
+var game_peer: MultiplayerPeer
 
 ## Seconds to wait for the two processes to find each other before giving up. Generous:
 ## a cold start on a loaded CI box is slower than it looks locally.
@@ -51,11 +53,16 @@ func _ready() -> void:
 		return
 	get_tree().set_multiplayer(ClassDB.instantiate(&"GoldNetMultiplayer"))
 
-	var peer := ENetMultiplayerPeer.new()
-	var err := peer.create_server(PORT, 8) if _is_server else peer.create_client("127.0.0.1", PORT)
+	var ki := args.find("--carriage")
+	var carriage := args[ki + 1] if ki != -1 and ki + 1 < args.size() else "udp"
+	var peer: MultiplayerPeer = ENetMultiplayerPeer.new() if carriage == "enet" \
+			else ClassDB.instantiate(&"GoldNetPeer")
+	var err: int = peer.call(&"create_server", PORT, 8) if _is_server \
+			else peer.call(&"create_client", "127.0.0.1", PORT)
 	if err != OK:
 		_bail("peer setup failed: %s" % error_string(err))
 		return
+	game_peer = peer
 	multiplayer.multiplayer_peer = peer
 
 	_case.setup(_is_server)
@@ -91,7 +98,8 @@ func _ready() -> void:
 	CommandStream.mark(self, &"_case_typed", {"n": {"type": TYPE_INT}, "f": {"type": TYPE_FLOAT},
 			"b": {"type": TYPE_BOOL}, "v": {}})
 
-	print("[%s] case=%s ready on udp:%d" % ["server" if _is_server else "client", _case_name, PORT])
+	print("[%s] case=%s carriage=%s ready on udp:%d" % ["server" if _is_server else "client", _case_name,
+			carriage, PORT])
 
 
 ## Spawn through the case's factory. Server-side only — the client reconstructs from the
@@ -102,10 +110,9 @@ func spawn(data: Variant) -> Node:
 
 # --- peer index registry ---
 #
-# Peer ids are assigned by ENet and tell the server nothing about which client process it
-# is talking to. Asymmetric multi-client cases ("hide this from client 0 only") need that
-# mapping, so each client reports its --client-index on connect. Rides the inner
-# SceneMultiplayer like any other @rpc; goldnet only replaces state replication.
+# Peer ids are assigned by the transport and tell the server nothing about which client process
+# it is talking to. Asymmetric multi-client cases ("hide this from client 0 only") need that
+# mapping, so each client reports its --client-index on connect.
 
 var _peer_index: Dictionary = {}  # peer id -> client index (server only)
 
@@ -155,16 +162,14 @@ func _case_typed(fields: Dictionary) -> void:
 	_case.on_command(multiplayer.get_remote_sender_id(), [fields["n"], fields["f"], fields["b"], fields["v"]])
 
 
-## Client → server: ask the case for its report. The ask and the report are on channel 1, which
-## keeps them on the inner: recv_sim times them as ENet's reliable traffic, which a receive sim's
-## loss doesn't drop. case_messages covers the netchan.
-@rpc("any_peer", "call_remote", "reliable", 1)
+## Client → server: ask the case for its report.
+@rpc("any_peer", "call_remote", "reliable")
 func _case_ask() -> void:
 	_case_report.rpc_id(multiplayer.get_remote_sender_id(), _case.report())
 
 
 ## Server → client, for a case to send back what it saw.
-@rpc("authority", "call_remote", "reliable", 1)
+@rpc("authority", "call_remote", "reliable")
 func _case_report(data: Variant) -> void:
 	_case.on_report(data)
 
@@ -204,7 +209,7 @@ func _case_msg_up_unrel(n: int) -> void:
 	_case.on_message(multiplayer.get_remote_sender_id(), "up_unrel", [n])
 
 
-## On channel 1, so off the netchan.
+## On channel 1, which goldnet ignores: it rides the netchan like the rest.
 @rpc("authority", "call_remote", "reliable", 1)
 func _case_msg_side(n: int) -> void:
 	_case.on_message(multiplayer.get_remote_sender_id(), "side", [n])

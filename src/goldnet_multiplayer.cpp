@@ -1,5 +1,5 @@
 #include "goldnet_multiplayer.h"
-#include "goldnet_link.h"
+#include "goldnet_peer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,7 +9,7 @@
 #include <godot_cpp/classes/e_net_packet_peer.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/multiplayer_spawner.hpp>
-#include <godot_cpp/classes/scene_multiplayer.hpp>
+#include <godot_cpp/classes/offline_multiplayer_peer.hpp>
 #include <godot_cpp/classes/scene_replication_config.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/script.hpp>
@@ -30,15 +30,11 @@ using namespace godot;
 // Default snapshot cadence when a synchronizer reports no interval (30 Hz).
 static const uint32_t DEFAULT_INTERVAL_MS = 33;
 
-// GOLDNET_RPC_STATS' per-send overhead guess: SceneMultiplayer's command byte, node and method ids
-// (about 4 bytes) plus ENet's per-command header (about 8). It is a constant, so it shifts every
-// row by the same amount and never reorders them.
-static const int RPC_HEADER_EST = 12;
-// What a snapshot costs on the wire beyond its bytes, for the rate budget: IP + UDP (28), ENet's
-// header and command (~10), and the _gn_recv RPC carrying it (~12). Close enough for a budget.
-static const int SNAPSHOT_WIRE_OVERHEAD = 50;
-// The same for a game RPC, whose own header rpc_wire_bytes already counts.
-static const int RPC_WIRE_OVERHEAD = 38;
+// What a packet costs on the wire beyond its bytes, for the rate budget: IPv4 + UDP, all of it
+// on GoldNetPeer, which adds nothing.
+static const int UDP_OVERHEAD = 28;
+// What another peer adds on top: ENet's header and command, about this.
+static const int OTHER_PEER_OVERHEAD = 12;
 
 // An entity's cross-peer identity: a hash of the node's scene path. Server and client
 // derive it the same way from the same path, so it matches without a handshake. Used for
@@ -403,9 +399,9 @@ static const uint8_t ARG_NIL = 64;
 static const uint8_t ARG_STRING = 65;
 static const uint8_t ARG_STRING_NAME = 66;
 static const uint8_t ARG_BYTES = 67;
-static const uint8_t ARG_DOUBLE = 68; // a float an f32 would change; the inner keeps those exact too
+static const uint8_t ARG_DOUBLE = 68; // a float an f32 would change; Variant keeps those exact too
 
-// An unreliable call bigger than this goes through the inner: a datagram is all or nothing, and one
+// An unreliable call bigger than this goes reliably instead: a datagram is all or nothing, and one
 // call this size would crowd out the rest of the packet's.
 static const int MAX_UNRELIABLE_MESSAGE = 512;
 
@@ -541,24 +537,33 @@ GoldNetMultiplayer::GoldNetMultiplayer() {
 			}
 		}
 	}
-	server.set_packet_overhead(SNAPSHOT_WIRE_OVERHEAD);
-	client.set_packet_overhead(SNAPSHOT_WIRE_OVERHEAD);
+	server.set_packet_overhead(link_overhead);
+	client.set_packet_overhead(link_overhead);
 	_refresh_interval();
-	inner = MultiplayerAPI::create_default_interface(); // a SceneMultiplayer
-
-	SceneMultiplayer *sm = Object::cast_to<SceneMultiplayer>(inner.ptr());
-	if (sm) {
-		sm->set_root_path(NodePath("/root"));
-	}
-
-	inner->connect("peer_connected", callable_mp(this, &GoldNetMultiplayer::_relay_peer_connected));
-	inner->connect("peer_disconnected", callable_mp(this, &GoldNetMultiplayer::_relay_peer_disconnected));
-	inner->connect("connected_to_server", callable_mp(this, &GoldNetMultiplayer::_relay_connected_to_server));
-	inner->connect("connection_failed", callable_mp(this, &GoldNetMultiplayer::_relay_connection_failed));
-	inner->connect("server_disconnected", callable_mp(this, &GoldNetMultiplayer::_relay_server_disconnected));
+	// As SceneMultiplayer starts: offline, which is a server of one.
+	peer = Ref<OfflineMultiplayerPeer>(memnew(OfflineMultiplayerPeer));
+	_watch_peer(true);
+	last_status = peer->get_connection_status();
 }
 
-GoldNetMultiplayer::~GoldNetMultiplayer() {}
+GoldNetMultiplayer::~GoldNetMultiplayer() {
+	_watch_peer(false);
+}
+
+void GoldNetMultiplayer::_watch_peer(bool p_on) {
+	if (peer.is_null()) {
+		return;
+	}
+	const Callable connected = callable_mp(this, &GoldNetMultiplayer::_on_peer_connected);
+	const Callable disconnected = callable_mp(this, &GoldNetMultiplayer::_on_peer_disconnected);
+	if (p_on) {
+		peer->connect("peer_connected", connected);
+		peer->connect("peer_disconnected", disconnected);
+	} else {
+		peer->disconnect("peer_connected", connected);
+		peer->disconnect("peer_disconnected", disconnected);
+	}
+}
 
 void GoldNetMultiplayer::_reset_client_state() {
 	ids.forget_learned(); // the ids a server gave this end mean nothing to the next one
@@ -581,7 +586,7 @@ void GoldNetMultiplayer::_reset_client_state() {
 static void hold_enet_throttle(const Ref<MultiplayerPeer> &p_peer, int32_t p_id) {
 	ENetMultiplayerPeer *enet = Object::cast_to<ENetMultiplayerPeer>(p_peer.ptr());
 	if (!enet || enet->get_unique_id() != 1) {
-		return; // a client only links to the server; its other peers are relayed, not ENet peers
+		return;
 	}
 	Ref<ENetPacketPeer> pp = enet->get_peer(p_id);
 	if (pp.is_valid()) {
@@ -607,27 +612,76 @@ void GoldNetMultiplayer::_end_server_session() {
 	}
 }
 
-void GoldNetMultiplayer::_relay_peer_connected(int64_t p_id) {
-	hold_enet_throttle(_get_multiplayer_peer(), (int32_t)p_id);
-	if (inner->get_unique_id() == 1) {
-		server.add_peer((int32_t)p_id); // before the game hears of it, so its handlers can send to it
+// Everything a session left behind, at either end, without telling the game: as SceneMultiplayer
+// clears when its peer is swapped, or before it reports the server gone.
+void GoldNetMultiplayer::_end_session() {
+	_end_server_session();
+	_reset_client_state();
+	sim.forget_link(1);
+	peer_ids.clear();
+}
+
+void GoldNetMultiplayer::_on_peer_connected(int64_t p_id) {
+	const int32_t id = (int32_t)p_id;
+	if (_on_server()) {
+		hold_enet_throttle(peer, id);
+		server.add_peer(id); // before the game hears of it, so its handlers can send to it
+	} else if (id == 1) {
+		_reset_client_state(); // a fresh session: old baselines mean nothing
+	} else {
+		return; // another client: no peer of ours
+	}
+	peer_ids.insert(id);
+	if (id == 1 && !_on_server()) {
+		emit_signal("connected_to_server");
 	}
 	emit_signal("peer_connected", p_id);
 }
-void GoldNetMultiplayer::_relay_peer_disconnected(int64_t p_id) {
-	_forget_peer((int32_t)p_id);
+
+void GoldNetMultiplayer::_on_peer_disconnected(int64_t p_id) {
+	const int32_t id = (int32_t)p_id;
+	if (!peer_ids.has(id)) {
+		return;
+	}
+	peer_ids.erase(id);
+	_forget_peer(id);
 	emit_signal("peer_disconnected", p_id);
 }
-void GoldNetMultiplayer::_relay_connected_to_server() {
-	_reset_client_state(); // fresh session — old baselines are meaningless
-	emit_signal("connected_to_server");
+
+// SceneMultiplayer's rule: a peer that drops to disconnected before it connected failed; one that had
+// connected lost its server. A host's own peer closing reads as the latter, as it does there.
+void GoldNetMultiplayer::_update_status() {
+	const MultiplayerPeer::ConnectionStatus status =
+			peer.is_valid() ? peer->get_connection_status() : MultiplayerPeer::CONNECTION_DISCONNECTED;
+	if (status == last_status) {
+		return;
+	}
+	const MultiplayerPeer::ConnectionStatus was = last_status;
+	last_status = status;
+	if (status != MultiplayerPeer::CONNECTION_DISCONNECTED) {
+		return;
+	}
+	_end_session();
+	emit_signal(was == MultiplayerPeer::CONNECTION_CONNECTING ? "connection_failed" : "server_disconnected");
 }
-void GoldNetMultiplayer::_relay_connection_failed() { emit_signal("connection_failed"); }
-void GoldNetMultiplayer::_relay_server_disconnected() {
-	_end_server_session(); // a host's own peer closing comes here too
-	_reset_client_state();
-	sim.forget_link(1);
-	emit_signal("server_disconnected");
+
+// Every packet the peer has is goldnet's: an uplink packet on the server, a snapshot on a client.
+void GoldNetMultiplayer::_read_packets() {
+	const Ref<MultiplayerPeer> src = _io();
+	const bool on_server = _on_server();
+	while (src.is_valid() && _io() == src && last_status == MultiplayerPeer::CONNECTION_CONNECTED &&
+			src->get_available_packet_count() > 0) {
+		const int32_t from = src->get_packet_peer();
+		const PackedByteArray bytes = src->get_packet();
+		if (bytes.is_empty() || !peer_ids.has(from)) {
+			continue;
+		}
+		if (on_server) {
+			_on_uplink(from, bytes.ptr(), (size_t)bytes.size());
+		} else if (from == 1) {
+			_apply_snapshot(bytes.ptr(), (size_t)bytes.size());
+		}
+	}
 }
 
 // A property we replicate: Godot's ALWAYS (sync) and ON_CHANGE (watch) both describe
@@ -635,7 +689,7 @@ void GoldNetMultiplayer::_relay_server_disconnected() {
 // acked baseline is skipped, which is exactly what ON_CHANGE asks for. Reading only the
 // sync flag made ON_CHANGE properties invisible in a MIXED config: _should_intercept saw
 // the ALWAYS property and claimed the synchronizer, then the slot walk dropped the
-// ON_CHANGE ones — so neither goldnet nor the inner replicated them, silently. (Both
+// ON_CHANGE ones — so nothing replicated them, silently. (Both
 // flags are false for NEVER, which is spawn-only and stays out.)
 static bool is_replicated_slot(const Ref<SceneReplicationConfig> &p_cfg, const NodePath &p_path) {
 	return p_cfg->property_get_sync(p_path) || p_cfg->property_get_watch(p_path);
@@ -658,43 +712,6 @@ bool GoldNetMultiplayer::_should_intercept(MultiplayerSynchronizer *p_sync) cons
 		}
 	}
 	return false;
-}
-
-// Find (or lazily create) the snapshot carrier at /root/__GoldNetLink. Stateless —
-// resolved by path each call so a freed/reloaded node is never dereferenced. The
-// node lives under the Window root, which outlives map scene changes.
-GoldNetLink *GoldNetMultiplayer::_ensure_link() {
-	SceneTree *tree = Object::cast_to<SceneTree>(Engine::get_singleton()->get_main_loop());
-	if (!tree) {
-		return nullptr;
-	}
-	Window *root = tree->get_root();
-	if (!root) {
-		return nullptr;
-	}
-	// Catch spawners already in the tree and every one added afterward, so their spawn_function is
-	// wrapped before any spawn() call. First of three arming points: here (our first poll), again
-	// when a peer is set, and finally the on-the-spot wrap in _object_configuration_add for a spawn
-	// that beat both. A consumer never has to arm it by hand.
-	capture_spawners();
-	GoldNetLink *l = Object::cast_to<GoldNetLink>(root->get_node_or_null(NodePath("__GoldNetLink")));
-	if (!l) {
-		l = memnew(GoldNetLink);
-		l->set_name("__GoldNetLink");
-		root->add_child(l);
-		l->set_multiplayer_authority(1);
-		Dictionary rpc_cfg;
-		rpc_cfg["rpc_mode"] = MultiplayerAPI::RPC_MODE_ANY_PEER;
-		rpc_cfg["transfer_mode"] = MultiplayerPeer::TRANSFER_MODE_UNRELIABLE;
-		rpc_cfg["call_local"] = false;
-		rpc_cfg["channel"] = 0;
-		l->rpc_config("_gn_recv", rpc_cfg);
-
-		// Client → server uplink: the snapshot ack and any commands. Unreliable, like the snapshot:
-		// each packet repeats the newest ack and every unacked command it can, so a lost one heals.
-		l->rpc_config("_gn_up", rpc_cfg);
-	}
-	return l;
 }
 
 // Resolve a synchronizer from its stable ObjectID, returning null if it has been
@@ -1086,7 +1103,7 @@ bool GoldNetMultiplayer::get_manual_send() const {
 }
 
 void GoldNetMultiplayer::send_snapshots() {
-	if (inner->get_multiplayer_peer().is_null() || inner->get_unique_id() != 1 || inner->get_peers().is_empty()) {
+	if (!_on_server() || peer_ids.is_empty()) {
 		return;
 	}
 	_drain_pending_spawns(); // this tick's spawns ride this tick's snapshot
@@ -1109,41 +1126,12 @@ bool GoldNetMultiplayer::get_auto_rate() const {
 
 // Charge a game RPC to each recipient's rate (see goldnet::Server::peer_rate). Its size is only
 // worked out when some recipient has a rate, so an unrated server pays nothing for this.
-void GoldNetMultiplayer::_charge_rpc(int32_t p_peer, const Array &p_args) {
-	if (inner->get_unique_id() != 1) {
-		return;
-	}
-	PackedInt32Array targets;
-	if (p_peer > 0) {
-		targets.push_back(p_peer);
-	} else {
-		PackedInt32Array peers = inner->get_peers();
-		for (int i = 0; i < peers.size(); i++) {
-			if (!(p_peer < 0 && peers[i] == -p_peer)) {
-				targets.push_back(peers[i]);
-			}
-		}
-	}
-	int bytes = -1;
-	uint32_t now = (uint32_t)Time::get_singleton()->get_ticks_msec();
-	for (int i = 0; i < targets.size(); i++) {
-		if (server.peer_stats(targets[i]).rate == 0) {
-			continue;
-		}
-		if (bytes < 0) {
-			bytes = rpc_wire_bytes(p_args) + RPC_WIRE_OVERHEAD;
-		}
-		server.charge(targets[i], (size_t)bytes, now);
-	}
-}
-
-
 // Replace, not merge: every key absent from p_cfg goes back to its default, so `sim_config = {}`
 // turns the whole simulation off and a read-back always matches what was written. Callers that mean
 // to change one knob read, modify and write (see WizardWars' /sim_* commands) — which is only safe
 // because every setter below is idempotent.
 template <class S>
-static bool apply_sim_config(S &r_sim, const Dictionary &p_cfg, const char *p_property) {
+static bool apply_sim_config(S &r_sim, const Dictionary &p_cfg, const char *p_property, int p_link_overhead) {
 	// Validate every key BEFORE applying any, so a typo rejects the whole write instead of half
 	// configuring the sim. Unbinding the seven per-knob properties took GDScript's own typo check
 	// away (an invalid property assignment used to be a runtime error); this replaces it. Without
@@ -1168,7 +1156,7 @@ static bool apply_sim_config(S &r_sim, const Dictionary &p_cfg, const char *p_pr
 	r_sim.set_spike_duration_s((float)p_cfg.get("spike_duration_s", S::SPIKE_DURATION_DEFAULT_S));
 	r_sim.set_bandwidth_bps((int)p_cfg.get("link_bps", S::BANDWIDTH_DEFAULT_BPS));
 	r_sim.set_queue_ms((int)p_cfg.get("link_queue_ms", S::QUEUE_DEFAULT_MS));
-	r_sim.set_packet_overhead((int)p_cfg.get("link_overhead", S::PACKET_OVERHEAD_DEFAULT));
+	r_sim.set_packet_overhead((int)p_cfg.get("link_overhead", p_link_overhead));
 	return true;
 }
 
@@ -1189,7 +1177,9 @@ static Dictionary read_sim_config(const S &p_sim) {
 }
 
 void GoldNetMultiplayer::set_sim_config(const Dictionary &p_cfg) {
-	apply_sim_config(sim, p_cfg, "sim_config");
+	if (apply_sim_config(sim, p_cfg, "sim_config", link_overhead)) {
+		sim_overhead_given = p_cfg.has("link_overhead");
+	}
 }
 
 Dictionary GoldNetMultiplayer::get_sim_config() const {
@@ -1197,8 +1187,11 @@ Dictionary GoldNetMultiplayer::get_sim_config() const {
 }
 
 void GoldNetMultiplayer::set_recv_sim_config(const Dictionary &p_cfg) {
-	if (apply_sim_config(recv_sim, p_cfg, "recv_sim_config") && recv_peer.is_valid()) {
-		apply_sim_config(recv_peer->get_sim(), p_cfg, "recv_sim_config");
+	if (apply_sim_config(recv_sim, p_cfg, "recv_sim_config", link_overhead)) {
+		recv_overhead_given = p_cfg.has("link_overhead");
+		if (recv_peer.is_valid()) {
+			apply_sim_config(recv_peer->get_sim(), p_cfg, "recv_sim_config", link_overhead);
+		}
 	}
 }
 
@@ -1207,7 +1200,7 @@ Dictionary GoldNetMultiplayer::get_recv_sim_config() const {
 }
 
 Dictionary GoldNetMultiplayer::get_peer_stats(int p_peer) const {
-	const bool on_server = inner->get_multiplayer_peer().is_valid() && inner->get_unique_id() == 1;
+	const bool on_server = _on_server();
 	const bool sim_peer = !on_server && recv_peer.is_valid();
 	// Only one end's stats apply; the other's stay at their zeros.
 	CoreServer::PeerStats sv;
@@ -1275,64 +1268,35 @@ static int rpc_wire_bytes(const Array &p_args) {
 	return n;
 }
 
-// Shared tail of both send funnels: this send's place on the simulated link and its latency/spike,
-// then send now, queue it, or drop it (a droppable send to a link whose buffer is full). Under a
-// link cap a broadcast is split per peer, since each peer's link is its own.
-Error GoldNetMultiplayer::_sim_send(int32_t p_peer, Object *p_object, const StringName &p_method, const Array &p_args,
-		bool p_droppable, int p_bytes) {
-	if (sim.bandwidth_bps() > 0 && p_peer <= 0) {
-		PackedInt32Array peers = inner->get_peers();
-		for (int i = 0; i < peers.size(); i++) {
-			if (p_peer < 0 && peers[i] == -p_peer) {
-				continue;
-			}
-			_sim_send(peers[i], p_object, p_method, p_args, p_droppable, p_bytes);
-		}
-		return OK;
+// Every packet this end sends: dropped, delayed or sent now, as the send sim says.
+void GoldNetMultiplayer::_send(int32_t p_peer, const uint8_t *p_data, size_t p_size) {
+	if (sim.loss_roll()) {
+		return; // simulated loss: the next one heals it, as on a real link
 	}
-	uint64_t now = Time::get_singleton()->get_ticks_msec();
-	if (sim.bandwidth_bps() > 0 && p_bytes < 0) {
-		p_bytes = rpc_wire_bytes(p_args);
-	}
-	int d = sim.schedule(p_peer, p_bytes > 0 ? (size_t)p_bytes : 0, p_droppable, now);
+	PackedByteArray bytes;
+	bytes.resize((int64_t)p_size);
+	memcpy(bytes.ptrw(), p_data, p_size);
+	const uint64_t now = Time::get_singleton()->get_ticks_msec();
+	const int d = sim.schedule(p_peer, p_size, true, now);
 	if (d < 0) {
-		return OK; // the link's buffer is full: dropped, as a real one would
+		return; // the link's buffer is full: dropped, as a real one would
 	}
 	if (d == 0) {
-		return inner->rpc(p_peer, p_object, p_method, p_args);
+		_put(p_peer, bytes);
+		return;
 	}
 	PendingSend ps;
 	ps.peer = p_peer;
-	ps.object_id = p_object->get_instance_id();
-	ps.method = p_method;
-	ps.args = p_args;
+	ps.bytes = bytes;
 	sim.enqueue(p_peer, d, ps, now);
-	return OK;
 }
 
-// Resolve whether an @rpc method is unreliable (loss-droppable), caching per (object, method). The
-// mode lives in two places the engine merges: node-level runtime rpc_config() (an explicit per-node
-// override) and the script's @rpc annotation config (the common case — WizardWars uses only these,
-// and get_node_rpc_config() does NOT surface them, so the script lookup is essential). A method in
-// neither, or a scriptless target, is treated as reliable → never dropped (safe default).
-bool GoldNetMultiplayer::_rpc_is_unreliable(Object *p_object, const StringName &p_method) {
-	uint64_t oid = p_object->get_instance_id();
-	HashMap<uint64_t, HashMap<StringName, bool>>::Iterator oit = _rpc_unreliable_cache.find(oid);
-	if (oit != _rpc_unreliable_cache.end()) {
-		HashMap<StringName, bool>::Iterator mit = oit->value.find(p_method);
-		if (mit != oit->value.end()) {
-			return mit->value;
-		}
+void GoldNetMultiplayer::_put(int32_t p_peer, const PackedByteArray &p_bytes) {
+	if (peer.is_null() || peer->get_connection_status() != MultiplayerPeer::CONNECTION_CONNECTED || !peer_ids.has(p_peer)) {
+		return;
 	}
-
-	bool unreliable = false;
-	Dictionary mc;
-	if (rpc_method_config(p_object, p_method, mc)) {
-		const int tm = (int)mc.get("transfer_mode", (int)MultiplayerPeer::TRANSFER_MODE_RELIABLE);
-		unreliable = tm == MultiplayerPeer::TRANSFER_MODE_UNRELIABLE || tm == MultiplayerPeer::TRANSFER_MODE_UNRELIABLE_ORDERED;
-	}
-	_rpc_unreliable_cache[oid][p_method] = unreliable;
-	return unreliable;
+	peer->set_target_peer(p_peer);
+	peer->put_packet(p_bytes);
 }
 
 void GoldNetMultiplayer::mark_dirty(Object *p_obj) {
@@ -1623,7 +1587,6 @@ void GoldNetMultiplayer::_make_slot_coding(MultiplayerSynchronizer *p_sync, cons
 // slot values, their visibility the PVS, and the snapshot rides the link's unreliable RPC.
 struct GoldNetMultiplayer::ServerHost {
 	GoldNetMultiplayer *gn;
-	GoldNetLink *link;
 
 	bool live(CoreServer::Entity &e) {
 		MultiplayerSynchronizer *sync = sync_from_objid(e.user.objid);
@@ -1673,18 +1636,12 @@ struct GoldNetMultiplayer::ServerHost {
 
 	// GOLDNET_LOSS drops snapshots to exercise self-heal: the peer's ack stalls, so the next frame
 	// keeps diffing against the same acked baseline and re-carries whatever changed since — no
-	// desync, no retransmit. Surviving snapshots route through the send-side sim (latency/spike).
+	// desync, no retransmit.
 	void send(int32_t peer, const goldnet::Writer &w) {
-		PackedByteArray bytes;
-		bytes.resize((int64_t)w.size());
-		memcpy(bytes.ptrw(), w.data(), w.size());
-		if (!gn->sim.loss_roll()) {
-			gn->_sim_send(peer, link, "_gn_recv", Array::make(bytes), true, 4 + 8 + (int)bytes.size());
-		}
-		gn->dbg_bytes += bytes.size();
+		gn->_send(peer, w.data(), w.size());
+		gn->dbg_bytes += w.size();
 		if (gn->rpc_stats) {
-			// The snapshot rides an RPC too: its PackedByteArray arg costs 8 bytes of Variant header.
-			gn->rpc_stats_snap_bytes += bytes.size() + 8 + RPC_HEADER_EST;
+			gn->rpc_stats_snap_bytes += w.size();
 			gn->rpc_stats_snap_sends++;
 		}
 	}
@@ -1735,13 +1692,9 @@ void GoldNetMultiplayer::_add_entities() {
 }
 
 void GoldNetMultiplayer::_server_tick() {
-	GoldNetLink *l = _ensure_link();
-	if (!l) {
-		return;
-	}
 	_add_entities();
 	uint32_t now = (uint32_t)Time::get_singleton()->get_ticks_msec();
-	ServerHost host{ this, l };
+	ServerHost host{ this };
 	server.tick(host, now);
 
 	if (dbg && now - dbg_last_ms > 2000) {
@@ -1841,9 +1794,9 @@ struct GoldNetMultiplayer::ClientHost {
 	}
 };
 
-void GoldNetMultiplayer::apply_snapshot(const PackedByteArray &p_bytes) {
+void GoldNetMultiplayer::_apply_snapshot(const uint8_t *p_data, size_t p_size) {
 	ClientHost host{ this };
-	goldnet::Client<Variant>::ApplyInfo info = client.apply(p_bytes.ptr(), (size_t)p_bytes.size(), host,
+	goldnet::Client<Variant>::ApplyInfo info = client.apply(p_data, p_size, host,
 			(uint32_t)Time::get_singleton()->get_ticks_msec());
 	// A spawn the game kept refusing, or a synchronizer that never got into the tree, held the ack
 	// until the core gave up and acked anyway: the server now counts it as delivered.
@@ -1868,7 +1821,7 @@ void GoldNetMultiplayer::apply_snapshot(const PackedByteArray &p_bytes) {
 			dbg_last_ms = now;
 			UtilityFunctions::print("[goldnet] recv seq=", info.seq, " base=", info.base_seq,
 					" spawn=", info.spawns, " despawn=", info.despawns,
-					" changed=", info.changed, " bytes=", (int)p_bytes.size(),
+					" changed=", info.changed, " bytes=", (int)p_size,
 					" registered=", (int)owned.size());
 		}
 	}
@@ -1890,12 +1843,9 @@ struct GoldNetMultiplayer::UplinkHost {
 	void message(int32_t peer, const uint8_t *data, size_t size, bool) { gn->_deliver_message(peer, data, size); }
 };
 
-void GoldNetMultiplayer::on_uplink(int32_t p_peer, const PackedByteArray &p_bytes) {
-	if (inner->get_unique_id() != 1) {
-		return;
-	}
+void GoldNetMultiplayer::_on_uplink(int32_t p_peer, const uint8_t *p_data, size_t p_size) {
 	UplinkHost host{ this };
-	server.receive_uplink(p_peer, p_bytes.ptr(), (size_t)p_bytes.size(), host,
+	server.receive_uplink(p_peer, p_data, p_size, host,
 			(uint32_t)Time::get_singleton()->get_ticks_msec());
 }
 
@@ -2141,7 +2091,7 @@ const GoldNetMultiplayer::CommandTarget *GoldNetMultiplayer::_command_target(uin
 	return t && ObjectDB::get_instance(t->object_id) ? t : nullptr;
 }
 
-// Call the method a command stands for, as the inner would have for the RPC: the same permission
+// Call the method a command stands for, as SceneMultiplayer would have for the RPC: the same permission
 // rule, and get_remote_sender_id() answering the client that sent it.
 void GoldNetMultiplayer::_deliver_command(int32_t p_peer, uint32_t p_stream, const goldnet::Command &p_cmd) {
 	const CommandTarget *t = _command_target(p_stream);
@@ -2204,11 +2154,10 @@ void GoldNetMultiplayer::_deliver_command(int32_t p_peer, uint32_t p_stream, con
 	command_sender = outer_sender;
 }
 
-// Queue one call to p_peer on the netchan: reliable, or in the datagram. False if it should go through
-// the inner instead (an unreliable call too big for a datagram).
-bool GoldNetMultiplayer::_send_message(int32_t p_peer, Node *p_node, const StringName &p_method, const Array &p_args,
+// Queue one call to p_peer on the netchan: reliable, or in the datagram.
+void GoldNetMultiplayer::_send_message(int32_t p_peer, Node *p_node, const StringName &p_method, const Array &p_args,
 		bool p_reliable) {
-	const bool on_server = inner->get_unique_id() == 1;
+	const bool on_server = _on_server();
 	const String path = String(p_node->get_path());
 	const String key = path + String("::") + String(p_method);
 	uint32_t id;
@@ -2243,6 +2192,11 @@ bool GoldNetMultiplayer::_send_message(int32_t p_peer, Node *p_node, const Strin
 		delivered = st.messages_delivered;
 	}
 	const bool known = reg_at && delivered > *reg_at;
+	if (!p_reliable && (int)(args.size() + (known ? 5 : reg.size())) > MAX_UNRELIABLE_MESSAGE) {
+		_warn_rpc_once(p_method, String("goldnet: unreliable RPC '") + String(p_method) +
+				"' is too big for the datagram, so it goes reliably.");
+		p_reliable = true;
+	}
 	// A call is its target's id and its arguments. An unreliable one to a target the peer may not know
 	// yet carries the registration in front instead, so it can go in the datagram with the rest.
 	goldnet::Writer call;
@@ -2252,9 +2206,6 @@ bool GoldNetMultiplayer::_send_message(int32_t p_peer, Node *p_node, const Strin
 		call.put_data(reg);
 	}
 	call.put_data(args);
-	if (!p_reliable && (int)call.size() > MAX_UNRELIABLE_MESSAGE) {
-		return false;
-	}
 	auto queue_reliable = [&](const goldnet::Writer &w) {
 		if (on_server) {
 			server.queue_reliable(p_peer, w.data(), w.size());
@@ -2273,16 +2224,22 @@ bool GoldNetMultiplayer::_send_message(int32_t p_peer, Node *p_node, const Strin
 	} else {
 		client.queue_unreliable(call.data(), call.size());
 	}
-	return true;
+}
+
+void GoldNetMultiplayer::_warn_rpc_once(const StringName &p_method, const String &p_message) {
+	if (!warned_rpcs.has(p_method)) {
+		warned_rpcs.insert(p_method);
+		UtilityFunctions::push_warning(p_message);
+	}
 }
 
 // GoldSrc dropped a client whose reliable channel overflowed: it isn't taking what it's sent.
 void GoldNetMultiplayer::_check_overflow(int32_t p_peer) {
-	Ref<MultiplayerPeer> mp = _get_multiplayer_peer();
+	const Ref<MultiplayerPeer> mp = peer;
 	if (mp.is_null()) {
 		return;
 	}
-	if (inner->get_unique_id() == 1) {
+	if (_on_server()) {
 		if (server.peer_stats(p_peer).overflowed) {
 			UtilityFunctions::push_error("goldnet: reliable channel overflowed for peer ", p_peer, "; dropping it.");
 			server.remove_peer(p_peer);
@@ -2295,7 +2252,7 @@ void GoldNetMultiplayer::_check_overflow(int32_t p_peer) {
 	}
 }
 
-// One message from p_from: a target registration, or a call, made the way the inner would have made it.
+// One message from p_from: a target registration, or a call, made the way SceneMultiplayer would have made it.
 void GoldNetMultiplayer::_deliver_message(int32_t p_from, const uint8_t *p_data, size_t p_size) {
 	goldnet::Reader r(p_data, p_size);
 	uint32_t id = goldnet::get_uvarint(&r);
@@ -2364,89 +2321,55 @@ void GoldNetMultiplayer::_deliver_message(int32_t p_from, const uint8_t *p_data,
 	command_sender = outer_sender;
 }
 
-// The RPC on the netchan, if it can go there: every call between the server and a client on channel 0.
-// A call declared on another channel goes through the inner, unordered against the netchan, as stock
-// orders each channel apart; so does a client's call to another client (the inner relays those).
-bool GoldNetMultiplayer::_netchan_rpc(int32_t p_peer, Object *p_object, const StringName &p_method, const Array &p_args) {
-	Ref<MultiplayerPeer> mp = inner->get_multiplayer_peer();
-	if (mp.is_null() || mp->get_connection_status() != MultiplayerPeer::CONNECTION_CONNECTED) {
-		return false;
-	}
-	Node *n = Object::cast_to<Node>(p_object);
-	if (!n || !n->is_inside_tree()) {
-		return false;
-	}
-	Dictionary cfg;
-	if (!rpc_method_config(p_object, p_method, cfg)) {
-		return false; // not an @rpc: the inner says so
-	}
-	if ((int)cfg.get("channel", 0) != 0) {
-		return false;
-	}
-	const bool reliable = (int)cfg.get("transfer_mode", (int)MultiplayerPeer::TRANSFER_MODE_RELIABLE) ==
-			MultiplayerPeer::TRANSFER_MODE_RELIABLE;
-	if (inner->get_unique_id() != 1) {
-		if (p_peer != 1 || !_send_message(1, n, p_method, p_args, reliable)) {
-			return false;
+// The RPC on the netchan, to each peer it names. A client talks to the server alone: a call meant for
+// other clients reaches the server only, or nobody, and says so once.
+void GoldNetMultiplayer::_netchan_rpc(int32_t p_peer, Node *p_node, const StringName &p_method, const Array &p_args,
+		bool p_reliable) {
+	if (!_on_server()) {
+		if (p_peer > 1 || p_peer == -1) {
+			_warn_rpc_once(p_method, String("goldnet: RPC '") + String(p_method) +
+					"' is for another client, and a client talks to the server alone; it was dropped.");
+			return;
 		}
-		_check_overflow(1);
-		return true;
+		if (p_peer != 1) {
+			_warn_rpc_once(p_method, String("goldnet: RPC '") + String(p_method) +
+					"' goes to the server only; nothing is relayed between clients.");
+		}
+		if (peer_ids.has(1)) {
+			_send_message(1, p_node, p_method, p_args, p_reliable);
+			_check_overflow(1);
+		}
+		return;
 	}
-	if (p_peer == 1) {
-		return false; // only ourselves
-	}
-	const PackedInt32Array peers = inner->get_peers();
 	std::vector<int32_t> targets;
 	if (p_peer > 0) {
-		if (!peers.has(p_peer)) {
-			return false; // the inner reports the unknown peer
-		}
+		ERR_FAIL_COND_MSG(!peer_ids.has(p_peer), vformat("Attempt to call RPC with unknown peer ID: %d.", p_peer));
 		targets.push_back(p_peer);
 	} else {
-		for (int i = 0; i < peers.size(); i++) {
-			if (peers[i] != -p_peer) {
-				targets.push_back(peers[i]);
+		for (const int32_t &id : peer_ids) {
+			if (id != -p_peer) {
+				targets.push_back(id);
 			}
 		}
 	}
 	for (int32_t t : targets) {
-		if (_send_message(t, n, p_method, p_args, reliable)) {
-			_check_overflow(t);
-		} else {
-			_charge_rpc(t, p_args);
-			_sim_send(t, p_object, p_method, p_args, !reliable);
-		}
+		_send_message(t, p_node, p_method, p_args, p_reliable);
+		_check_overflow(t);
 	}
-	if ((bool)cfg.get("call_local", false) && (p_peer == 0 || (p_peer < 0 && p_peer != -1))) {
-		inner->rpc(1, p_object, p_method, p_args); // the server's own copy, as the inner makes it
-	}
-	return true;
 }
 
 // Client: one uplink packet, whenever the core says one is due (goldnet::Client::uplink_due).
 void GoldNetMultiplayer::_send_uplink() {
-	Ref<MultiplayerPeer> peer = inner->get_multiplayer_peer();
-	if (peer.is_null() || peer->get_connection_status() != MultiplayerPeer::CONNECTION_CONNECTED ||
-			inner->get_unique_id() == 1) {
+	if (last_status != MultiplayerPeer::CONNECTION_CONNECTED || _on_server() || !peer_ids.has(1)) {
 		return;
 	}
 	const uint32_t now = (uint32_t)Time::get_singleton()->get_ticks_msec();
 	if (!client.uplink_due(now)) {
 		return;
 	}
-	GoldNetLink *l = _ensure_link();
-	if (!l) {
-		return;
-	}
 	goldnet::Writer w;
 	client.write_uplink(w, now);
-	if (sim.loss_percent() > 0 && sim.loss_roll()) {
-		return; // simulated drop
-	}
-	PackedByteArray bytes;
-	bytes.resize((int64_t)w.size());
-	memcpy(bytes.ptrw(), w.data(), w.size());
-	_sim_send(1, l, "_gn_up", Array::make(bytes), true, (int)w.size() + 8);
+	_send(1, w.data(), w.size());
 }
 
 void GoldNetMultiplayer::set_command_rate(double p_hz) {
@@ -2467,37 +2390,32 @@ bool GoldNetMultiplayer::get_auto_command_rate() const {
 }
 
 Error GoldNetMultiplayer::_poll() {
-	// Before the inner polls, since that is when its peer flushes: a command made this frame goes out
-	// this frame, as the RPC it replaces would have.
+	// First of three arming points for spawner capture: here, once the tree exists; again when a peer
+	// is set; and the on-the-spot wrap in _object_configuration_add for a spawn that beat both. A
+	// no-op once armed.
+	capture_spawners();
+	_update_status();
+	if (last_status == MultiplayerPeer::CONNECTION_DISCONNECTED) {
+		return OK;
+	}
+	// Before the peer polls: a command made this frame goes out this frame.
 	_send_uplink();
-	Error e = inner->poll();
-	_ensure_link();
+	_io()->poll();
+	_update_status();
+	_read_packets();
 	uint64_t now = Time::get_singleton()->get_ticks_msec();
-	// Pump the send-side sim every poll on BOTH ends: a client delays its input RPCs here (the
-	// client→server leg), a server its snapshots + RPCs (server→client). Also advances the spike timer.
-	sim.pump([this](PendingSend &ps) {
-		Object *o = ObjectDB::get_instance(ps.object_id);
-		if (o) {
-			inner->rpc(ps.peer, o, ps.method, ps.args);
-		}
-	}, now);
-	// A peerless MultiplayerAPI has no unique id to report, and asking for one logs an error.
-	// That is a normal state, not a broken one — the API sits peerless before the first session
-	// and again after one ends (including a join the server refused because it was full) — and
-	// because this runs every poll, one error becomes a continuous stream for as long as the
-	// game is open. Nothing below applies without a peer: the server branch needs one anyway. A
-	// client whose server went away still holds its peer, closed, which logs the same way.
-	Ref<MultiplayerPeer> mp = inner->get_multiplayer_peer();
-	if (mp.is_null() || mp->get_connection_status() == MultiplayerPeer::CONNECTION_DISCONNECTED) {
-		return e;
+	// The send sim's delayed packets, on both ends; this also advances its spike timer.
+	sim.pump([this](PendingSend &ps) { _put(ps.peer, ps.bytes); }, now);
+	if (last_status != MultiplayerPeer::CONNECTION_CONNECTED) {
+		return OK;
 	}
 	if (rpc_stats) {
 		_rpc_stats_print(now);
 	}
-	if (inner->get_unique_id() == 1) {
+	if (_on_server()) {
 		_drain_pending_spawns(); // every poll — pick up spawns promptly
 		_detect_despawns();
-		if (!manual_send && inner->get_peers().size() > 0) {
+		if (!manual_send && !peer_ids.is_empty()) {
 			// Advance the deadline by the interval rather than resetting it to the clock we happened
 			// to read. `last = now` makes every period the interval rounded UP to the next poll, so
 			// the cadence inherits the poll granularity and loses the remainder every time: a server
@@ -2520,56 +2438,94 @@ Error GoldNetMultiplayer::_poll() {
 			}
 		}
 	}
-	return e;
+	return OK;
 }
 
 void GoldNetMultiplayer::_set_multiplayer_peer(const Ref<MultiplayerPeer> &p_peer) {
-	// Second arming point: the moment a session starts, covering a game that spawns after setting the
-	// peer but before our first poll. Idempotent.
-	capture_spawners();
-	_end_server_session();
-	// A client's peer goes in behind the receive sim; a server (id 1) or no peer goes in as is.
-	recv_peer.unref();
-	if (p_peer.is_valid() && p_peer->get_unique_id() != 1) {
-		recv_peer.instantiate();
-		recv_peer->wrap(p_peer);
-		apply_sim_config(recv_peer->get_sim(), read_sim_config(recv_sim), "recv_sim_config");
-		inner->set_multiplayer_peer(recv_peer);
+	if (p_peer == peer) {
 		return;
 	}
-	inner->set_multiplayer_peer(p_peer);
+	ERR_FAIL_COND_MSG(p_peer.is_valid() && p_peer->get_connection_status() == MultiplayerPeer::CONNECTION_DISCONNECTED,
+			"Supplied MultiplayerPeer must be connecting or connected.");
+	capture_spawners();
+	_watch_peer(false);
+	// As SceneMultiplayer swaps peers: the old session's state goes, and nobody is told.
+	_end_session();
+	last_status = MultiplayerPeer::CONNECTION_DISCONNECTED;
+	peer = p_peer;
+	recv_peer.unref();
+	if (peer.is_valid()) {
+		_watch_peer(true);
+		// Every packet goldnet sends is an unreliable datagram on channel 0.
+		peer->set_transfer_channel(0);
+		peer->set_transfer_mode(MultiplayerPeer::TRANSFER_MODE_UNRELIABLE);
+		// The rate budget, and the sims' link unless told otherwise, charge what this peer really adds.
+		link_overhead = UDP_OVERHEAD + (Object::cast_to<GoldNetPeer>(peer.ptr()) ? 0 : OTHER_PEER_OVERHEAD);
+		server.set_packet_overhead(link_overhead);
+		client.set_packet_overhead(link_overhead);
+		if (!sim_overhead_given) {
+			sim.set_packet_overhead(link_overhead);
+		}
+		if (!recv_overhead_given) {
+			recv_sim.set_packet_overhead(link_overhead);
+		}
+		// A client's packets are read through the receive sim; a server's as they come.
+		if (peer->get_unique_id() != 1) {
+			recv_peer.instantiate();
+			recv_peer->wrap(peer);
+			apply_sim_config(recv_peer->get_sim(), read_sim_config(recv_sim), "recv_sim_config", link_overhead);
+		}
+	}
+	_update_status();
 }
 
-// The game's own peer, never the receive sim's wrapper around it.
 Ref<MultiplayerPeer> GoldNetMultiplayer::_get_multiplayer_peer() {
-	Ref<MultiplayerPeer> p = inner->get_multiplayer_peer();
-	if (recv_peer.is_valid() && p.ptr() == recv_peer.ptr()) {
-		return recv_peer->get_wrapped();
-	}
-	return p;
+	return peer;
 }
 
 int32_t GoldNetMultiplayer::_get_unique_id() const {
-	return inner->get_unique_id();
+	// ENet errors on asking an inactive peer, so a closed one is asked nothing.
+	if (peer.is_null() || peer->get_connection_status() == MultiplayerPeer::CONNECTION_DISCONNECTED) {
+		return 0;
+	}
+	return peer->get_unique_id();
 }
 
 PackedInt32Array GoldNetMultiplayer::_get_peer_ids() const {
-	return inner->get_peers();
+	PackedInt32Array out;
+	for (const int32_t &id : peer_ids) {
+		out.push_back(id);
+	}
+	return out;
 }
 
+// The single chokepoint every game @rpc passes through, with SceneMultiplayer's rules: an RPC needs a
+// connected peer and an @rpc config, a call to yourself needs call_local, and call_local runs the local
+// copy after sending, with the sender reading as this end.
 Error GoldNetMultiplayer::_rpc(int32_t p_peer, Object *p_object, const StringName &p_method, const Array &p_args) {
-	// The single chokepoint every game @rpc passes through — goldnet's other send funnel. Apply
-	// send-side loss (unreliable only) + latency/spike here; the game can't observe the few-ms
-	// deferral (same contract the old net_latency_sim.gd send wrappers had). Loss drops only
-	// UNRELIABLE RPCs — dropping a reliable one would stop ENet retransmitting it and desync state
-	// A command stream's calls skip this: they ride the uplink, whose own send
-	// (_send_uplink) the sim applies to.
+	ERR_FAIL_COND_V_MSG(peer.is_null(), ERR_UNCONFIGURED, "Trying to call an RPC while no multiplayer peer is active.");
+	Node *n = Object::cast_to<Node>(p_object);
+	ERR_FAIL_COND_V_MSG(!n || !n->is_inside_tree(), ERR_INVALID_PARAMETER, "The object must be a valid Node inside the SceneTree");
+	ERR_FAIL_COND_V_MSG(peer->get_connection_status() != MultiplayerPeer::CONNECTION_CONNECTED, ERR_CONNECTION_ERROR,
+			"Trying to call an RPC via a multiplayer peer which is not connected.");
+	Dictionary cfg;
+	ERR_FAIL_COND_V_MSG(!rpc_method_config(p_object, p_method, cfg), ERR_INVALID_PARAMETER,
+			vformat("Unable to get the RPC configuration for the function \"%s\" at path: \"%s\". This happens when the "
+					"method is missing or not marked for RPCs in the local script.",
+					p_method, n->get_path()));
+	const int32_t self = _get_unique_id();
+	const bool call_local = (bool)cfg.get("call_local", false);
+	ERR_FAIL_COND_V_MSG(p_peer == self && !call_local, ERR_INVALID_PARAMETER,
+			"RPC '" + String(p_method) + "' on yourself is not allowed by selected mode.");
+	const bool reliable = (int)cfg.get("transfer_mode", (int)MultiplayerPeer::TRANSFER_MODE_RELIABLE) ==
+			MultiplayerPeer::TRANSFER_MODE_RELIABLE;
 	if (rpc_stats) {
-		_rpc_stats_count(p_peer, p_object, p_method, p_args);
+		_rpc_stats_count(p_peer, p_object, p_method, p_args, !reliable);
 	}
-	// A command stream's call rides the uplink instead (see _command_stream).
-	if (p_peer == 1 && inner->get_multiplayer_peer().is_valid() && inner->get_unique_id() != 1) {
-		if (const CommandSignature *sig = _command_stream(p_object, p_method)) {
+	if (p_peer != self) {
+		// A command stream's call rides the uplink instead (see _command_stream).
+		const CommandSignature *sig = p_peer == 1 && self != 1 ? _command_stream(p_object, p_method) : nullptr;
+		if (sig) {
 			goldnet::Command cmd;
 			if (!command_from_args(sig->forms, sig->names, sig->table, p_method, p_args, cmd)) {
 				return ERR_INVALID_PARAMETER;
@@ -2578,28 +2534,27 @@ Error GoldNetMultiplayer::_rpc(int32_t p_peer, Object *p_object, const StringNam
 				client.set_command_schema(sig->id, sig->kinds);
 			}
 			client.push_command(sig->id, std::move(cmd), (uint32_t)Time::get_singleton()->get_ticks_msec());
-			return OK;
+		} else {
+			_netchan_rpc(p_peer, n, p_method, p_args, reliable);
 		}
 	}
-	if (_netchan_rpc(p_peer, p_object, p_method, p_args)) {
-		return OK;
+	if (call_local && (p_peer == 0 || p_peer == self || (p_peer < 0 && p_peer != -self))) {
+		const int32_t outer_sender = command_sender;
+		command_sender = self;
+		n->callv(p_method, p_args);
+		command_sender = outer_sender;
 	}
-	const bool simulating = sim.loss_percent() > 0 || sim.bandwidth_bps() > 0;
-	const bool droppable = simulating && _rpc_is_unreliable(p_object, p_method);
-	if (droppable && sim.loss_percent() > 0 && sim.loss_roll()) {
-		return OK; // simulated drop
-	}
-	_charge_rpc(p_peer, p_args);
-	return _sim_send(p_peer, p_object, p_method, p_args, droppable);
+	return OK;
 }
 
-void GoldNetMultiplayer::_rpc_stats_count(int32_t p_peer, Object *p_object, const StringName &p_method, const Array &p_args) {
-	if (p_peer == inner->get_unique_id()) {
+void GoldNetMultiplayer::_rpc_stats_count(int32_t p_peer, Object *p_object, const StringName &p_method, const Array &p_args,
+		bool p_unreliable) {
+	if (p_peer == _get_unique_id()) {
 		return; // a call to ourselves never reaches the wire
 	}
 	int recipients = 1;
 	if (p_peer <= 0) {
-		recipients = inner->get_peers().size();
+		recipients = peer_ids.size();
 		if (p_peer < 0 && recipients > 0) {
 			recipients -= 1;
 		}
@@ -2607,13 +2562,10 @@ void GoldNetMultiplayer::_rpc_stats_count(int32_t p_peer, Object *p_object, cons
 	if (recipients <= 0) {
 		return;
 	}
-	int bytes = RPC_HEADER_EST;
-	for (int i = 0; i < p_args.size(); i++) {
-		bytes += UtilityFunctions::var_to_bytes(p_args[i]).size();
-	}
+	const int bytes = rpc_wire_bytes(p_args);
 	RpcStat &s = rpc_stats_methods[p_method];
 	if (s.calls == 0) {
-		s.unreliable = _rpc_is_unreliable(p_object, p_method);
+		s.unreliable = p_unreliable;
 		Ref<Script> scr = p_object->get_script();
 		s.owner = scr.is_valid() ? scr->get_path().get_file() : p_object->get_class();
 	}
@@ -2641,15 +2593,15 @@ void GoldNetMultiplayer::_rpc_stats_print(uint64_t p_now) {
 		rows.push_back({ kv.key, kv.value });
 	}
 	std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.second.bytes > b.second.bytes; });
-	if (inner->get_unique_id() == 1) {
-		for (int32_t peer : server.peers()) {
-			const CoreServer::PeerStats st = server.peer_stats(peer);
-			UtilityFunctions::print("[goldnet rpc]   netchan peer ", peer, ": reliable ",
+	if (_on_server()) {
+		for (int32_t id : server.peers()) {
+			const CoreServer::PeerStats st = server.peer_stats(id);
+			UtilityFunctions::print("[goldnet rpc]   netchan peer ", id, ": reliable ",
 					(int64_t)st.messages_delivered, "/", (int64_t)st.messages_queued,
 					" delivered, ", (int64_t)st.datagrams_dropped, " datagrams dropped");
 		}
 	}
-	UtilityFunctions::print("[goldnet rpc] ", String::num(secs, 1), "s peers=", inner->get_peers().size(),
+	UtilityFunctions::print("[goldnet rpc] ", String::num(secs, 1), "s peers=", (int64_t)peer_ids.size(),
 			" snapshot=", String::num(rpc_stats_snap_bytes / 1024.0 / secs, 2), " KB/s (",
 			String::num(rpc_stats_snap_sends / secs, 0), " sends/s) rpc=",
 			String::num(rpc_bytes / 1024.0 / secs, 2), " KB/s (", String::num(rpc_sends / secs, 0), " sends/s)");
@@ -2666,14 +2618,13 @@ void GoldNetMultiplayer::_rpc_stats_print(uint64_t p_now) {
 }
 
 int32_t GoldNetMultiplayer::_get_remote_sender_id() const {
-	return command_sender != 0 ? command_sender : inner->get_remote_sender_id();
+	return command_sender;
 }
 
 Error GoldNetMultiplayer::_object_configuration_add(Object *p_object, const Variant &p_config) {
 	// A spawn is reported to the MultiplayerAPI as object_configuration_add(spawned_node,
 	// spawner). We already learned the reconstruction data from the wrapped spawn_function
-	// (see _wrap_spawner / _spawn_trampoline), so nothing to do here but claim it — do not
-	// forward to the inner.
+	// (see _wrap_spawner / _spawn_trampoline), so nothing to do here but claim it.
 	if (MultiplayerSpawner *sp = Object::cast_to<MultiplayerSpawner>(p_config)) {
 		// Unless we never wrapped it. Then this spawn's spawn_function ran unintercepted and its
 		// recipe is gone for good: the recipe is the ARGUMENT to spawn(), consumed on the way in,
@@ -2685,7 +2636,7 @@ Error GoldNetMultiplayer::_object_configuration_add(Object *p_object, const Vari
 		// itself, not by our trampoline, so detection never depends on the thing that failed.
 		// Server-only — a client rebuilds through _apply_spawn, which calls orig_fn and add_child
 		// directly and never routes back through here.
-		if (p_object != nullptr && inner->get_unique_id() == 1 && !spawners.has(sp->get_instance_id())) {
+		if (p_object != nullptr && _on_server() && !spawners.has(sp->get_instance_id())) {
 			_wrap_spawner(sp);
 			ERR_PRINT(String("goldnet: spawner '") + String(sp->get_name()) +
 					"' spawned before it was captured - that one node will not replicate "
@@ -2701,9 +2652,9 @@ Error GoldNetMultiplayer::_object_configuration_add(Object *p_object, const Vari
 		owned.insert(objid); // its id comes from the server: handed out there, bound here
 		entities_to_add.insert(objid); // the server's core takes it once it's live (_add_entities)
 		_refresh_interval(); // intervals are set before the sync enters the tree
-		return OK; // we own it — do not forward to the inner
+		return OK;
 	}
-	return inner->object_configuration_add(p_object, p_config);
+	return OK; // nothing per-tick to replicate (a spawn-only config): nothing to do
 }
 
 Error GoldNetMultiplayer::_object_configuration_remove(Object *p_object, const Variant &p_config) {
@@ -2730,5 +2681,5 @@ Error GoldNetMultiplayer::_object_configuration_remove(Object *p_object, const V
 			return OK;
 		}
 	}
-	return inner->object_configuration_remove(p_object, p_config);
+	return OK;
 }

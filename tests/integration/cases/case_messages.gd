@@ -6,14 +6,14 @@ extends "res://test_case.gd"
 ##   - unreliable calls arrive only in increasing order: a late packet's never play
 ##   - a call bigger than a reliable block arrives whole, cut into fragments on the way
 ##   - call_local still runs on the server, and get_remote_sender_id() names the caller
-##   - a call declared on a non-zero channel stays off the netchan, and still arrives
+##   - a call declared on a non-zero channel rides the netchan all the same
 ##
-## The message stats are the evidence goldnet carried them: the inner would deliver the same calls.
+## The message stats are the evidence goldnet carried them.
 ##
 ##   t=0.2-2.2  server: 120 reliable and 120 unreliable calls at 60 Hz; client: 60 of each up, 30 Hz
 ##   t=0.3      server: one call_local call
 ##   t=0.5      server: one 6 KB call (8 fragments)
-##   t=1.0      server: SIDE_COUNT reliable calls on channel 1, which must queue no message
+##   t=1.0      server: SIDE_COUNT reliable calls on channel 1, each queuing a message
 ##   t=7.0      client asks for the report
 
 const LOSSY := {"loss_percent": 30, "latency_min_ms": 20, "latency_max_ms": 20, "seed": 5}
@@ -107,7 +107,7 @@ func client_step(t: float) -> void:
 	check(_big == _big_bytes(), "the big call arrived whole (%d bytes)" % _big.size())
 	check_eq(_local, [[1, 7]], "the client got the call_local call once")
 	check_eq(_side, range(SIDE_COUNT), "every channel-1 call arrived once, in order")
-	check_eq(r["side_queued"], 0, "and none of them went on the netchan")
+	check(r["side_queued"] >= SIDE_COUNT, "and they went on the netchan (%d queued)" % r["side_queued"])
 	check_eq(r["local"], [[1, 7]], "the server ran its own copy once")
 	check_eq(r["up"], range(UP_COUNT), "every reliable uplink call arrived once, in order")
 	check(_increasing(r["up_unrel"]), "unreliable uplink calls only ever arrive newer than the last")

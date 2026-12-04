@@ -5,7 +5,7 @@ extends "res://test_case.gd"
 ## ON_CHANGE property never reached the wire — in EITHER config shape, for two reasons:
 ##
 ##   MIXED           intercepted (an ALWAYS prop is present), then the slot walk dropped
-##                   the ON_CHANGE ones -> goldnet skipped them and the inner never saw
+##                   the ON_CHANGE ones -> goldnet skipped them and nothing else saw
 ##                   the synchronizer
 ##   all ON_CHANGE   not intercepted, so it fell through to the inner SceneMultiplayer —
 ##                   which cannot replicate it either, because goldnet owns the spawner
