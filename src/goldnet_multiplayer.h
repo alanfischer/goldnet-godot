@@ -60,6 +60,11 @@ class GoldNetMultiplayer : public MultiplayerAPIExtension {
 	HashSet<int32_t> peer_ids;
 	MultiplayerPeer::ConnectionStatus last_status = MultiplayerPeer::CONNECTION_DISCONNECTED;
 	HashSet<StringName> warned_rpcs; // RPCs already warned about (too big, or to another client)
+	// What the peer adds to each packet on the wire, UDP/IP included: the rate budget's per-packet
+	// cost, and the sims' unless a config names its own link_overhead.
+	int link_overhead = 40;
+	bool sim_overhead_given = false;
+	bool recv_overhead_given = false;
 
 	// How each of a synchronizer's slots goes on the wire, the same on both ends: its kind, from the
 	// property's declared type and its gn_quant / gn_grid hint (see _make_slot_coding).

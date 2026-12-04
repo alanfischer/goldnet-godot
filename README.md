@@ -172,8 +172,9 @@ loss levels where reliable replication drops clients (see **Performance** below)
    runtime property for it). Network-condition
    simulation is one `sim_config` dictionary property — keys `loss_percent`, `seed`,
    `latency_min_ms`, `latency_max_ms`, `spike_ms`, `spike_interval_s`,
-   `spike_duration_s`, and a slow link's `link_bps` / `link_queue_ms` / `link_overhead` —
-   which **replaces** the whole config on write, so `sim_config = {}`
+   `spike_duration_s`, and a slow link's `link_bps` / `link_queue_ms` / `link_overhead` (bytes
+   each packet adds on the wire; by default what the peer really adds, 28 on `GoldNetPeer` and 40
+   on others) — which **replaces** the whole config on write, so `sim_config = {}`
    is the off switch, a read-back matches what was written, and an unknown key is an
    error rather than a silent reset. To change one knob, read-modify-write; every
    setter is idempotent, so that disturbs nothing else (including the seed). To act on

@@ -1127,7 +1127,7 @@ bool GoldNetMultiplayer::get_auto_rate() const {
 // to change one knob read, modify and write (see WizardWars' /sim_* commands) — which is only safe
 // because every setter below is idempotent.
 template <class S>
-static bool apply_sim_config(S &r_sim, const Dictionary &p_cfg, const char *p_property) {
+static bool apply_sim_config(S &r_sim, const Dictionary &p_cfg, const char *p_property, int p_link_overhead) {
 	// Validate every key BEFORE applying any, so a typo rejects the whole write instead of half
 	// configuring the sim. Unbinding the seven per-knob properties took GDScript's own typo check
 	// away (an invalid property assignment used to be a runtime error); this replaces it. Without
@@ -1152,7 +1152,7 @@ static bool apply_sim_config(S &r_sim, const Dictionary &p_cfg, const char *p_pr
 	r_sim.set_spike_duration_s((float)p_cfg.get("spike_duration_s", S::SPIKE_DURATION_DEFAULT_S));
 	r_sim.set_bandwidth_bps((int)p_cfg.get("link_bps", S::BANDWIDTH_DEFAULT_BPS));
 	r_sim.set_queue_ms((int)p_cfg.get("link_queue_ms", S::QUEUE_DEFAULT_MS));
-	r_sim.set_packet_overhead((int)p_cfg.get("link_overhead", S::PACKET_OVERHEAD_DEFAULT));
+	r_sim.set_packet_overhead((int)p_cfg.get("link_overhead", p_link_overhead));
 	return true;
 }
 
@@ -1173,7 +1173,9 @@ static Dictionary read_sim_config(const S &p_sim) {
 }
 
 void GoldNetMultiplayer::set_sim_config(const Dictionary &p_cfg) {
-	apply_sim_config(sim, p_cfg, "sim_config");
+	if (apply_sim_config(sim, p_cfg, "sim_config", link_overhead)) {
+		sim_overhead_given = p_cfg.has("link_overhead");
+	}
 }
 
 Dictionary GoldNetMultiplayer::get_sim_config() const {
@@ -1181,8 +1183,11 @@ Dictionary GoldNetMultiplayer::get_sim_config() const {
 }
 
 void GoldNetMultiplayer::set_recv_sim_config(const Dictionary &p_cfg) {
-	if (apply_sim_config(recv_sim, p_cfg, "recv_sim_config") && recv_peer.is_valid()) {
-		apply_sim_config(recv_peer->get_sim(), p_cfg, "recv_sim_config");
+	if (apply_sim_config(recv_sim, p_cfg, "recv_sim_config", link_overhead)) {
+		recv_overhead_given = p_cfg.has("link_overhead");
+		if (recv_peer.is_valid()) {
+			apply_sim_config(recv_peer->get_sim(), p_cfg, "recv_sim_config", link_overhead);
+		}
 	}
 }
 
@@ -2454,14 +2459,21 @@ void GoldNetMultiplayer::_set_multiplayer_peer(const Ref<MultiplayerPeer> &p_pee
 	if (peer.is_valid()) {
 		peer->connect("peer_connected", callable_mp(this, &GoldNetMultiplayer::_on_peer_connected));
 		peer->connect("peer_disconnected", callable_mp(this, &GoldNetMultiplayer::_on_peer_disconnected));
-		const int overhead = UDP_OVERHEAD + (Object::cast_to<GoldNetPeer>(peer.ptr()) ? 0 : OTHER_PEER_OVERHEAD);
-		server.set_packet_overhead(overhead);
-		client.set_packet_overhead(overhead);
+		// The rate budget, and the sims' link unless told otherwise, charge what this peer really adds.
+		link_overhead = UDP_OVERHEAD + (Object::cast_to<GoldNetPeer>(peer.ptr()) ? 0 : OTHER_PEER_OVERHEAD);
+		server.set_packet_overhead(link_overhead);
+		client.set_packet_overhead(link_overhead);
+		if (!sim_overhead_given) {
+			sim.set_packet_overhead(link_overhead);
+		}
+		if (!recv_overhead_given) {
+			recv_sim.set_packet_overhead(link_overhead);
+		}
 		// A client's packets are read through the receive sim; a server's as they come.
 		if (peer->get_unique_id() != 1) {
 			recv_peer.instantiate();
 			recv_peer->wrap(peer);
-			apply_sim_config(recv_peer->get_sim(), read_sim_config(recv_sim), "recv_sim_config");
+			apply_sim_config(recv_peer->get_sim(), read_sim_config(recv_sim), "recv_sim_config", link_overhead);
 			io = recv_peer;
 		}
 	}
