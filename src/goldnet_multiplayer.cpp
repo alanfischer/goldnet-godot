@@ -543,6 +543,8 @@ GoldNetMultiplayer::GoldNetMultiplayer() {
 	// As SceneMultiplayer starts: offline, which is a server of one.
 	peer = Ref<OfflineMultiplayerPeer>(memnew(OfflineMultiplayerPeer));
 	io = peer;
+	peer->connect("peer_connected", callable_mp(this, &GoldNetMultiplayer::_on_peer_connected));
+	peer->connect("peer_disconnected", callable_mp(this, &GoldNetMultiplayer::_on_peer_disconnected));
 	last_status = peer->get_connection_status();
 }
 
