@@ -537,21 +537,31 @@ GoldNetMultiplayer::GoldNetMultiplayer() {
 			}
 		}
 	}
-	server.set_packet_overhead(UDP_OVERHEAD + OTHER_PEER_OVERHEAD);
-	client.set_packet_overhead(UDP_OVERHEAD + OTHER_PEER_OVERHEAD);
+	server.set_packet_overhead(link_overhead);
+	client.set_packet_overhead(link_overhead);
 	_refresh_interval();
 	// As SceneMultiplayer starts: offline, which is a server of one.
 	peer = Ref<OfflineMultiplayerPeer>(memnew(OfflineMultiplayerPeer));
-	io = peer;
-	peer->connect("peer_connected", callable_mp(this, &GoldNetMultiplayer::_on_peer_connected));
-	peer->connect("peer_disconnected", callable_mp(this, &GoldNetMultiplayer::_on_peer_disconnected));
+	_watch_peer(true);
 	last_status = peer->get_connection_status();
 }
 
 GoldNetMultiplayer::~GoldNetMultiplayer() {
-	if (peer.is_valid()) {
-		peer->disconnect("peer_connected", callable_mp(this, &GoldNetMultiplayer::_on_peer_connected));
-		peer->disconnect("peer_disconnected", callable_mp(this, &GoldNetMultiplayer::_on_peer_disconnected));
+	_watch_peer(false);
+}
+
+void GoldNetMultiplayer::_watch_peer(bool p_on) {
+	if (peer.is_null()) {
+		return;
+	}
+	const Callable connected = callable_mp(this, &GoldNetMultiplayer::_on_peer_connected);
+	const Callable disconnected = callable_mp(this, &GoldNetMultiplayer::_on_peer_disconnected);
+	if (p_on) {
+		peer->connect("peer_connected", connected);
+		peer->connect("peer_disconnected", disconnected);
+	} else {
+		peer->disconnect("peer_connected", connected);
+		peer->disconnect("peer_disconnected", disconnected);
 	}
 }
 
@@ -611,14 +621,6 @@ void GoldNetMultiplayer::_end_session() {
 	peer_ids.clear();
 }
 
-int32_t GoldNetMultiplayer::_uid() const {
-	// ENet errors on asking an inactive peer, so a closed one is asked nothing.
-	if (peer.is_null() || peer->get_connection_status() == MultiplayerPeer::CONNECTION_DISCONNECTED) {
-		return 0;
-	}
-	return peer->get_unique_id();
-}
-
 void GoldNetMultiplayer::_on_peer_connected(int64_t p_id) {
 	const int32_t id = (int32_t)p_id;
 	if (_on_server()) {
@@ -665,9 +667,9 @@ void GoldNetMultiplayer::_update_status() {
 
 // Every packet the peer has is goldnet's: an uplink packet on the server, a snapshot on a client.
 void GoldNetMultiplayer::_read_packets() {
-	const Ref<MultiplayerPeer> src = io;
+	const Ref<MultiplayerPeer> src = _io();
 	const bool on_server = _on_server();
-	while (src.is_valid() && io == src && last_status == MultiplayerPeer::CONNECTION_CONNECTED &&
+	while (src.is_valid() && _io() == src && last_status == MultiplayerPeer::CONNECTION_CONNECTED &&
 			src->get_available_packet_count() > 0) {
 		const int32_t from = src->get_packet_peer();
 		const PackedByteArray bytes = src->get_packet();
@@ -1293,8 +1295,6 @@ void GoldNetMultiplayer::_put(int32_t p_peer, const PackedByteArray &p_bytes) {
 	if (peer.is_null() || peer->get_connection_status() != MultiplayerPeer::CONNECTION_CONNECTED || !peer_ids.has(p_peer)) {
 		return;
 	}
-	peer->set_transfer_channel(0);
-	peer->set_transfer_mode(MultiplayerPeer::TRANSFER_MODE_UNRELIABLE);
 	peer->set_target_peer(p_peer);
 	peer->put_packet(p_bytes);
 }
@@ -2400,7 +2400,7 @@ Error GoldNetMultiplayer::_poll() {
 	}
 	// Before the peer polls: a command made this frame goes out this frame.
 	_send_uplink();
-	io->poll();
+	_io()->poll();
 	_update_status();
 	_read_packets();
 	uint64_t now = Time::get_singleton()->get_ticks_msec();
@@ -2448,19 +2448,17 @@ void GoldNetMultiplayer::_set_multiplayer_peer(const Ref<MultiplayerPeer> &p_pee
 	ERR_FAIL_COND_MSG(p_peer.is_valid() && p_peer->get_connection_status() == MultiplayerPeer::CONNECTION_DISCONNECTED,
 			"Supplied MultiplayerPeer must be connecting or connected.");
 	capture_spawners();
-	if (peer.is_valid()) {
-		peer->disconnect("peer_connected", callable_mp(this, &GoldNetMultiplayer::_on_peer_connected));
-		peer->disconnect("peer_disconnected", callable_mp(this, &GoldNetMultiplayer::_on_peer_disconnected));
-	}
+	_watch_peer(false);
 	// As SceneMultiplayer swaps peers: the old session's state goes, and nobody is told.
 	_end_session();
 	last_status = MultiplayerPeer::CONNECTION_DISCONNECTED;
 	peer = p_peer;
-	io = p_peer;
 	recv_peer.unref();
 	if (peer.is_valid()) {
-		peer->connect("peer_connected", callable_mp(this, &GoldNetMultiplayer::_on_peer_connected));
-		peer->connect("peer_disconnected", callable_mp(this, &GoldNetMultiplayer::_on_peer_disconnected));
+		_watch_peer(true);
+		// Every packet goldnet sends is an unreliable datagram on channel 0.
+		peer->set_transfer_channel(0);
+		peer->set_transfer_mode(MultiplayerPeer::TRANSFER_MODE_UNRELIABLE);
 		// The rate budget, and the sims' link unless told otherwise, charge what this peer really adds.
 		link_overhead = UDP_OVERHEAD + (Object::cast_to<GoldNetPeer>(peer.ptr()) ? 0 : OTHER_PEER_OVERHEAD);
 		server.set_packet_overhead(link_overhead);
@@ -2476,7 +2474,6 @@ void GoldNetMultiplayer::_set_multiplayer_peer(const Ref<MultiplayerPeer> &p_pee
 			recv_peer.instantiate();
 			recv_peer->wrap(peer);
 			apply_sim_config(recv_peer->get_sim(), read_sim_config(recv_sim), "recv_sim_config", link_overhead);
-			io = recv_peer;
 		}
 	}
 	_update_status();
@@ -2487,7 +2484,11 @@ Ref<MultiplayerPeer> GoldNetMultiplayer::_get_multiplayer_peer() {
 }
 
 int32_t GoldNetMultiplayer::_get_unique_id() const {
-	return _uid();
+	// ENet errors on asking an inactive peer, so a closed one is asked nothing.
+	if (peer.is_null() || peer->get_connection_status() == MultiplayerPeer::CONNECTION_DISCONNECTED) {
+		return 0;
+	}
+	return peer->get_unique_id();
 }
 
 PackedInt32Array GoldNetMultiplayer::_get_peer_ids() const {
@@ -2512,7 +2513,7 @@ Error GoldNetMultiplayer::_rpc(int32_t p_peer, Object *p_object, const StringNam
 			vformat("Unable to get the RPC configuration for the function \"%s\" at path: \"%s\". This happens when the "
 					"method is missing or not marked for RPCs in the local script.",
 					p_method, n->get_path()));
-	const int32_t self = _uid();
+	const int32_t self = _get_unique_id();
 	const bool call_local = (bool)cfg.get("call_local", false);
 	ERR_FAIL_COND_V_MSG(p_peer == self && !call_local, ERR_INVALID_PARAMETER,
 			"RPC '" + String(p_method) + "' on yourself is not allowed by selected mode.");
@@ -2548,7 +2549,7 @@ Error GoldNetMultiplayer::_rpc(int32_t p_peer, Object *p_object, const StringNam
 
 void GoldNetMultiplayer::_rpc_stats_count(int32_t p_peer, Object *p_object, const StringName &p_method, const Array &p_args,
 		bool p_unreliable) {
-	if (p_peer == _uid()) {
+	if (p_peer == _get_unique_id()) {
 		return; // a call to ourselves never reaches the wire
 	}
 	int recipients = 1;

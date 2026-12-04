@@ -106,9 +106,8 @@ loss levels where reliable replication drops clients (see **Performance** below)
    clear time out by its size over the rate; while that's in the future the peer is
    **choked** — it gets no snapshot that tick, and the next one it does get deltas against
    its acked baseline, so it carries the latest state rather than a backlog. A slow link
-   then gets fewer snapshots instead of a queue in front of every one of them. RPCs on the
-   netchan wait for the peer's next snapshot like everything else; ones on the inner (see
-   **RPCs on the netchan**) still go out when choked, but they count.
+   then gets fewer snapshots instead of a queue in front of every one of them. RPCs ride the
+   netchan, so they wait for the peer's next snapshot like everything else.
    ```gdscript
    gn.rate = 5000                    # client, bytes/sec; 0 = unlimited (the default)
    gn.auto_rate = true               # or let goldnet pick it

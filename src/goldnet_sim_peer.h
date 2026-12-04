@@ -49,7 +49,6 @@ protected:
 
 public:
 	void wrap(const Ref<MultiplayerPeer> &p_peer);
-	Ref<MultiplayerPeer> get_wrapped() const { return wrapped; }
 	Sim &get_sim() { return sim; }
 	const Sim &get_sim() const { return sim; }
 	// What the sim has let through, in total: what a meter on the far side of a slow link would

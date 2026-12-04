@@ -74,8 +74,8 @@ private:
 	int64_t packets_received = 0;
 
 	uint32_t _now() const;
-	void _send_to(const Addr &p_to, const uint8_t *p_data, size_t p_size);
-	void _send_to_server(const uint8_t *p_data, size_t p_size);
+	void _send(const Addr *p_to, const uint8_t *p_data, size_t p_size);
+	void _queue(int32_t p_from, const PackedByteArray *p_received, const uint8_t *p_data, size_t p_size);
 	void _reset();
 
 protected:

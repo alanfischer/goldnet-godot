@@ -29,17 +29,12 @@ static String refusal_text(goldnet::Refusal p_why, uint8_t p_server_version, con
 struct GoldNetPeer::ServerHost {
 	GoldNetPeer *p;
 	bool defer = false; // a disconnect the game asked for: reported on the next poll, as ENet does
+	const PackedByteArray *received = nullptr;
 
-	void send(const Addr &p_to, const uint8_t *p_data, size_t p_size) { p->_send_to(p_to, p_data, p_size); }
+	void send(const Addr &p_to, const uint8_t *p_data, size_t p_size) { p->_send(&p_to, p_data, p_size); }
 	std::string admit(const Addr &, const uint8_t *, size_t) { return std::string(); }
 	void connected(int32_t p_peer, const Addr &) { p->emit_signal("peer_connected", p_peer); }
-	void data(int32_t p_peer, const uint8_t *p_data, size_t p_size) {
-		Packet pk;
-		pk.data.resize((int64_t)p_size);
-		memcpy(pk.data.ptrw(), p_data, p_size);
-		pk.from = p_peer;
-		p->incoming.push_back(std::move(pk));
-	}
+	void data(int32_t p_peer, const uint8_t *p_data, size_t p_size) { p->_queue(p_peer, received, p_data, p_size); }
 	void disconnected(int32_t p_peer, goldnet::Ending, const std::string &) {
 		if (defer) {
 			p->pending_disconnects.push_back(p_peer);
@@ -51,8 +46,9 @@ struct GoldNetPeer::ServerHost {
 
 struct GoldNetPeer::ClientHost {
 	GoldNetPeer *p;
+	const PackedByteArray *received = nullptr;
 
-	void send(const uint8_t *p_data, size_t p_size) { p->_send_to_server(p_data, p_size); }
+	void send(const uint8_t *p_data, size_t p_size) { p->_send(nullptr, p_data, p_size); }
 	void connected(int32_t) {
 		p->status = CONNECTION_CONNECTED;
 		p->emit_signal("peer_connected", 1);
@@ -61,13 +57,7 @@ struct GoldNetPeer::ClientHost {
 		p->close_reason = refusal_text(p_why, p_server_version, p_text);
 		p->_reset();
 	}
-	void data(const uint8_t *p_data, size_t p_size) {
-		Packet pk;
-		pk.data.resize((int64_t)p_size);
-		memcpy(pk.data.ptrw(), p_data, p_size);
-		pk.from = 1;
-		p->incoming.push_back(std::move(pk));
-	}
+	void data(const uint8_t *p_data, size_t p_size) { p->_queue(1, received, p_data, p_size); }
 	void disconnected(goldnet::Ending p_how, const std::string &p_text) {
 		if (p_how == goldnet::Ending::TIMED_OUT) {
 			p->close_reason = "The connection timed out.";
@@ -83,29 +73,33 @@ uint32_t GoldNetPeer::_now() const {
 	return (uint32_t)Time::get_singleton()->get_ticks_msec();
 }
 
-void GoldNetPeer::_send_to(const Addr &p_to, const uint8_t *p_data, size_t p_size) {
+// p_to null: the client's socket, connected to its server.
+void GoldNetPeer::_send(const Addr *p_to, const uint8_t *p_data, size_t p_size) {
 	if (udp.is_null()) {
 		return;
 	}
 	PackedByteArray b;
 	b.resize((int64_t)p_size);
 	memcpy(b.ptrw(), p_data, p_size);
-	udp->set_dest_address(p_to.ip, p_to.port);
+	if (p_to) {
+		udp->set_dest_address(p_to->ip, p_to->port);
+	}
 	udp->put_packet(b);
 	bytes_sent += (int64_t)p_size;
 	packets_sent++;
 }
 
-void GoldNetPeer::_send_to_server(const uint8_t *p_data, size_t p_size) {
-	if (udp.is_null()) {
-		return;
+// A data packet is the whole datagram it arrived in, so it shares that buffer rather than copying it.
+void GoldNetPeer::_queue(int32_t p_from, const PackedByteArray *p_received, const uint8_t *p_data, size_t p_size) {
+	Packet pk;
+	if (p_received && p_received->ptr() == p_data && (size_t)p_received->size() == p_size) {
+		pk.data = *p_received;
+	} else {
+		pk.data.resize((int64_t)p_size);
+		memcpy(pk.data.ptrw(), p_data, p_size);
 	}
-	PackedByteArray b;
-	b.resize((int64_t)p_size);
-	memcpy(b.ptrw(), p_data, p_size);
-	udp->put_packet(b);
-	bytes_sent += (int64_t)p_size;
-	packets_sent++;
+	pk.from = p_from;
+	incoming.push_back(std::move(pk));
 }
 
 void GoldNetPeer::_reset() {
@@ -189,16 +183,7 @@ Dictionary GoldNetPeer::get_totals() const {
 }
 
 GoldNetPeer::~GoldNetPeer() {
-	if (mode == MODE_CLIENT) {
-		ClientHost h{ this };
-		connector.disconnect(h);
-	} else if (mode == MODE_SERVER) {
-		ServerHost h{ this, true };
-		listener.close(std::string(), h);
-	}
-	if (udp.is_valid()) {
-		udp->close();
-	}
+	_close();
 }
 
 void GoldNetPeer::_poll() {
@@ -224,9 +209,11 @@ void GoldNetPeer::_poll() {
 		if (mode == MODE_SERVER) {
 			const Addr from{ u->get_packet_ip(), u->get_packet_port() };
 			ServerHost h{ this };
+			h.received = &b;
 			listener.receive(from, b.ptr(), (size_t)b.size(), h, _now());
 		} else {
 			ClientHost h{ this };
+			h.received = &b;
 			connector.receive(b.ptr(), (size_t)b.size(), h, _now());
 		}
 	}

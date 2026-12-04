@@ -55,16 +55,10 @@ func _ready() -> void:
 
 	var ki := args.find("--carriage")
 	var carriage := args[ki + 1] if ki != -1 and ki + 1 < args.size() else "udp"
-	var peer: MultiplayerPeer
-	var err := OK
-	if carriage == "enet":
-		var enet := ENetMultiplayerPeer.new()
-		err = enet.create_server(PORT, 8) if _is_server else enet.create_client("127.0.0.1", PORT)
-		peer = enet
-	else:
-		var udp: MultiplayerPeer = ClassDB.instantiate(&"GoldNetPeer")
-		err = udp.create_server(PORT, 8) if _is_server else udp.create_client("127.0.0.1", PORT)
-		peer = udp
+	var peer: MultiplayerPeer = ENetMultiplayerPeer.new() if carriage == "enet" \
+			else ClassDB.instantiate(&"GoldNetPeer")
+	var err: int = peer.call(&"create_server", PORT, 8) if _is_server \
+			else peer.call(&"create_client", "127.0.0.1", PORT)
 	if err != OK:
 		_bail("peer setup failed: %s" % error_string(err))
 		return

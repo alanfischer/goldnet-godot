@@ -52,16 +52,18 @@ namespace godot {
 class GoldNetMultiplayer : public MultiplayerAPIExtension {
 	GDCLASS(GoldNetMultiplayer, MultiplayerAPIExtension)
 
-	// The game's peer (an OfflineMultiplayerPeer until it sets one), and what packets are read from:
+	// The game's peer (an OfflineMultiplayerPeer until it sets one). Packets are read through _io():
 	// the peer itself, or on a client the receive sim wrapped around it.
 	Ref<MultiplayerPeer> peer;
-	Ref<MultiplayerPeer> io;
+	Ref<MultiplayerPeer> _io() const { return recv_peer.is_valid() ? Ref<MultiplayerPeer>(recv_peer) : peer; }
+	void _watch_peer(bool p_on); // our handlers on the peer's signals, or off
 	// Server: the connected clients. Client: the server, once connected.
 	HashSet<int32_t> peer_ids;
 	MultiplayerPeer::ConnectionStatus last_status = MultiplayerPeer::CONNECTION_DISCONNECTED;
 	HashSet<StringName> warned_rpcs; // RPCs already warned about (too big, or to another client)
 	// What the peer adds to each packet on the wire, UDP/IP included: the rate budget's per-packet
-	// cost, and the sims' unless a config names its own link_overhead.
+	// cost, and the sims' unless a config names its own link_overhead. Until a peer is set, an
+	// ENet-like guess.
 	int link_overhead = 40;
 	bool sim_overhead_given = false;
 	bool recv_overhead_given = false;
@@ -185,8 +187,7 @@ class GoldNetMultiplayer : public MultiplayerAPIExtension {
 	void _send(int32_t p_peer, const uint8_t *p_data, size_t p_size);
 	void _put(int32_t p_peer, const PackedByteArray &p_bytes);
 
-	int32_t _uid() const;      // this end's id; 0 with no session
-	bool _on_server() const { return _uid() == 1; }
+	bool _on_server() const { return _get_unique_id() == 1; }
 	void _reset_client_state();
 	void _forget_peer(int32_t p_id);  // a peer's state, here and in the core
 	void _end_server_session();       // every peer's, when a hosted session ends
